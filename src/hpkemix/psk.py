@@ -72,7 +72,7 @@ def suite_id(kem_id=KEM_ID, kdf_id=KDF_ID, aead_id=AEAD_ID):
     for value in (kem_id, kdf_id, aead_id):
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFF:
             _fail()
-    return b"HPKE" + _u16(kem_id) + _u16(aead_id) + _u16(kdf_id)
+    return b"HPKE" + _u16(kem_id) + _u16(kdf_id) + _u16(aead_id)
 
 
 def derive_key_pair(seed):
@@ -112,33 +112,50 @@ def decap(private, enc):
     return pow(value, scalar, P)
 
 
+def _bytes_arg(value, low=0, high=64):
+    if not isinstance(value, (bytes, bytearray)):
+        _fail()
+    data = bytes(value)
+    if not low <= len(data) <= high:
+        _fail()
+    return data
+
+
 def labeled_extract(suite, salt, label, ikm):
     """HMAC over the tag, the suite, the label and the input key material."""
+    suite = _bytes_arg(suite, 0, 64)
+    salt = _bytes_arg(salt, 0, 64)
+    label = _bytes_arg(label, 0, 64)
+    ikm = _bytes_arg(ikm, 0, 0xFFFF)
     body = (
         TAG
-        + bytes(suite)
-        + _u16(len(label)) + bytes(label)
-        + _u16(len(ikm)) + bytes(ikm)
+        + suite
+        + _u16(len(label)) + label
+        + _u16(len(ikm)) + ikm
     )
-    return hmac.new(bytes(salt), body, hashlib.sha256).digest()
+    return hmac.new(salt, body, hashlib.sha256).digest()
 
 
 def labeled_expand(suite, prk, label, info, length):
     """HKDF expansion with the output length and the label prefixes."""
     if isinstance(length, bool) or not isinstance(length, int) or length < 1:
         _fail()
+    suite = _bytes_arg(suite, 0, 64)
+    prk = _bytes_arg(prk, 0, 0xFFFF)
+    label = _bytes_arg(label, 0, 64)
+    info = _bytes_arg(info, 0, 0xFFFF)
     body = (
         _u16(length)
         + TAG
-        + bytes(suite)
-        + _u16(len(label)) + bytes(label)
-        + _u16(len(info)) + bytes(info)
+        + suite
+        + _u16(len(label)) + label
+        + _u16(len(info)) + info
     )
     out = b""
     block = b""
     counter = 1
     while len(out) < length:
-        block = hmac.new(bytes(prk), block + body + bytes([counter]), hashlib.sha256).digest()
+        block = hmac.new(prk, block + body + bytes([counter]), hashlib.sha256).digest()
         out += block
         counter += 1
     return out[:length]
@@ -155,17 +172,17 @@ def key_schedule(mode, shared, info, psk=b"", psk_id=b""):
     psk_id = _blob(psk_id, 0, 64)
     info = _blob(info, 0, 64)
     eae_prk = labeled_extract(suite, b"", b"eae_prk", shared.to_bytes(2, "big"))
-    psk_id_hash = labeled_extract(suite, b"", b"psk_id_hash", b"")
+    psk_id_hash = labeled_extract(suite, b"", b"psk_id_hash", psk_id)
     info_hash = labeled_extract(suite, b"", b"info_hash", info)
-    context = bytes([MODE_BASE]) + psk_id_hash + info_hash
-    secret = labeled_extract(suite, eae_prk, b"secret", b"")
+    context = bytes([mode]) + psk_id_hash + info_hash
+    secret = labeled_extract(suite, eae_prk, b"secret", psk)
     return {
         "suite": suite,
         "secret": secret,
         "context": context,
-        "key": labeled_expand(suite, secret, b"base_nonce", context, KEY_LEN),
-        "nonce": labeled_expand(suite, secret, b"key", context, NONCE_LEN),
-        "exporter_secret": labeled_expand(suite, secret, b"exp", context, EXPORT_LEN),
+        "key": labeled_expand(suite, secret, b"key", context, KEY_LEN),
+        "nonce": labeled_expand(suite, secret, b"base_nonce", context, NONCE_LEN),
+        "exporter_secret": labeled_expand(suite, secret, b"export", context, EXPORT_LEN),
     }
 
 
@@ -173,9 +190,16 @@ def export(session, exporter_context, length=EXPORT_LEN):
     """Exported secret bound to the caller context and the requested length."""
     if not isinstance(session, dict) or "exporter_secret" not in session:
         _fail()
+    suite = session.get("suite")
+    if not isinstance(suite, (bytes, bytearray)):
+        _fail()
+    if not isinstance(exporter_context, (bytes, bytearray)):
+        _fail()
     if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= EXPORT_MAX:
         _fail()
-    return labeled_expand(session["suite"], session["exporter_secret"], b"export", b"", length)
+    return labeled_expand(
+        bytes(suite), bytes(session["exporter_secret"]), b"export", bytes(exporter_context), length
+    )
 
 
 def new_store():
@@ -216,7 +240,7 @@ def open_session(store, private, enc, info, exporter_context, length=EXPORT_LEN,
 
     result["stage"] = "schedule"
     result["stages"] = list(STAGES[:3])
-    mode = MODE_PSK if psk and psk_id else MODE_BASE
+    mode = MODE_PSK if (psk or psk_id) else MODE_BASE
     session = key_schedule(mode, shared, info, psk, psk_id)
     result["key"] = session["key"]
     result["nonce"] = session["nonce"]
@@ -224,7 +248,12 @@ def open_session(store, private, enc, info, exporter_context, length=EXPORT_LEN,
 
     result["stage"] = "bind"
     result["stages"] = list(STAGES[:4])
-    store["exports"].append(b"pending")
+    if mode == MODE_PSK and not (psk and psk_id):
+        result["reason"] = "missing_psk_material"
+        return result
+    if mode == MODE_BASE and (psk or psk_id):
+        result["reason"] = "unexpected_psk_material"
+        return result
 
     result["stage"] = "verdict"
     result["stages"] = list(STAGES)
@@ -235,7 +264,11 @@ def open_session(store, private, enc, info, exporter_context, length=EXPORT_LEN,
         result["reason"] = "bad_context"
         return result
     digest = hashlib.sha256(
-        b"mix|" + bytes([mode]) + b"|" + info + b"|" + str(length).encode("ascii")
+        b"mix|"
+        + bytes([mode])
+        + _u16(len(psk_id)) + bytes(psk_id)
+        + _u16(len(info)) + bytes(info)
+        + _u16(length)
     ).digest()[:16]
     if digest in store["exports"]:
         result["reason"] = "replay_export"
